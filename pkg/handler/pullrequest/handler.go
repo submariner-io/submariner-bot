@@ -2,6 +2,7 @@ package pullrequest
 
 import (
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 
@@ -117,12 +118,114 @@ func isGitHubActionsUpdatePR(pr *github.PullRequestPayload, gh ghclient.GH) bool
 	return true
 }
 
+// evaluateAutoApprove reports whether the PR matches auto-approve rules.
+// A non-nil error means the check could not be completed (e.g. ListFiles failed);
+// callers must not treat that as a confirmed mismatch (do not dismiss approvals).
+func evaluateAutoApprove(config *repoconfig.BotConfig, pr *github.PullRequestPayload, gh ghclient.GH) (bool, error) {
+	if config == nil || config.AutoApprove == nil || len(config.AutoApprove.OnlyPaths) == 0 {
+		return false, nil
+	}
+
+	files, err := gh.ListFiles(int(pr.Number))
+	if err != nil {
+		return false, err
+	}
+
+	if len(files) == 0 {
+		return false, nil
+	}
+
+	for _, file := range files {
+		if !pathMatchesAny(file.GetFilename(), config.AutoApprove.OnlyPaths) {
+			return false, nil
+		}
+		// Renames must also have the source path under only-paths (avoid moving
+		// an out-of-scope file into an allowed path to gain auto-approve).
+		if prev := file.GetPreviousFilename(); prev != "" {
+			if !pathMatchesAny(prev, config.AutoApprove.OnlyPaths) {
+				return false, nil
+			}
+		}
+	}
+
+	return true, nil
+}
+
+func pathMatchesAny(filename string, patterns []string) bool {
+	for _, pattern := range patterns {
+		if pathMatches(filename, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathMatches(filename, pattern string) bool {
+	switch {
+	case strings.HasSuffix(pattern, "/*"):
+		prefix := strings.TrimSuffix(pattern, "*")
+		return strings.HasPrefix(filename, prefix)
+	case strings.HasSuffix(pattern, "/"):
+		return strings.HasPrefix(filename, pattern)
+	case filename == pattern:
+		return true
+	default:
+		matched, err := path.Match(pattern, filename)
+		return err == nil && matched
+	}
+}
+
+// reconcilePathAutoApprove approves or withdraws path-based auto-approvals.
+// A failed config read leaves existing approvals alone. A successful read with
+// auto-approve missing/empty is a confirmed disable and withdraws on synchronize.
+func reconcilePathAutoApprove(pr *github.PullRequestPayload, gh ghclient.GH, config *repoconfig.BotConfig, configErr error) {
+	prNum := int(pr.Number)
+
+	if configErr != nil {
+		// Incomplete config load — do not dismiss; retry on a later event.
+		return
+	}
+
+	autoApproveEnabled := config != nil && config.AutoApprove != nil && len(config.AutoApprove.OnlyPaths) > 0
+	if !autoApproveEnabled {
+		if pr.Action == "synchronize" {
+			klog.Infof("PR #%d auto-approve disabled in base config; dismissing bot approvals", prNum)
+			if err := gh.DismissOwnApprovals(prNum); err != nil {
+				klog.Errorf("Error while dismissing auto-approve on PR #%d: %s", prNum, err)
+			}
+		}
+		return
+	}
+
+	match, evalErr := evaluateAutoApprove(config, pr, gh)
+	if evalErr != nil {
+		klog.Errorf("Auto-approve evaluation failed for PR #%d: %s", prNum, evalErr)
+		return
+	}
+	if match {
+		if pr.Action == "opened" || pr.Action == "synchronize" {
+			klog.Infof("Auto-approving PR #%d at %s: all changed files match only-paths",
+				prNum, pr.PullRequest.Head.Sha)
+			if err := gh.ApprovePR(prNum, pr.PullRequest.Head.Sha); err != nil {
+				klog.Errorf("Error while auto-approving PR #%d: %s", prNum, err)
+			}
+		}
+		return
+	}
+	if pr.Action == "synchronize" {
+		klog.Infof("PR #%d no longer matches auto-approve rules; dismissing bot approvals", prNum)
+		if err := gh.DismissOwnApprovals(prNum); err != nil {
+			klog.Errorf("Error while dismissing auto-approve on PR #%d: %s", prNum, err)
+		}
+	}
+}
+
 func openOrSync(gitRepo *git.Git, pr *github.PullRequestPayload, gh ghclient.GH) error {
 	prNum := int(pr.Number)
 
-	config, err := repoconfig.Read(gitRepo, pr.PullRequest.Base.Sha)
-	if err != nil {
-		klog.Infof("Error reading bot config: %s", err)
+	config, configErr := repoconfig.Read(gitRepo, pr.PullRequest.Base.Sha)
+	if configErr != nil {
+		klog.Infof("Error reading bot config: %s", configErr)
 	}
 
 	readyToReviewMsg := ""
@@ -131,7 +234,7 @@ func openOrSync(gitRepo *git.Git, pr *github.PullRequestPayload, gh ghclient.GH)
 		if pr.Action == "opened" && (isDependabotPR(pr) || isKonfluxBotPR(pr)) {
 			label := *config.LabelApproved.Label
 			klog.Infof("Adding label %s to PR #%d from %s", label, prNum, pr.PullRequest.User.Login)
-			err = gh.AddLabel(prNum, label)
+			err := gh.AddLabel(prNum, label)
 			if err != nil {
 				klog.Errorf("Error while adding label %s to PR #%d from %s: %s", label, prNum, pr.PullRequest.User.Login, err)
 			}
@@ -149,15 +252,17 @@ func openOrSync(gitRepo *git.Git, pr *github.PullRequestPayload, gh ghclient.GH)
 
 	if pr.Action == "opened" && isBotPR(pr) {
 		klog.Infof("Enabling auto-merge and approving PR #%d from %s", prNum, pr.PullRequest.User.Login)
-		err = gh.EnableAutoMerge(prNum)
+		err := gh.EnableAutoMerge(prNum)
 		if err != nil {
 			klog.Errorf("Error while enabling auto-merge for PR #%d from %s: %s", prNum, pr.PullRequest.User.Login, err)
 		}
 
-		err = gh.ApprovePR(prNum)
+		err = gh.ApprovePR(prNum, pr.PullRequest.Head.Sha)
 		if err != nil {
 			klog.Errorf("Error while approving PR #%d from %s: %s", prNum, pr.PullRequest.User.Login, err)
 		}
+	} else if !isBotPR(pr) {
+		reconcilePathAutoApprove(pr, gh, config, configErr)
 	}
 
 	// If the pull request is coming from a local branch
@@ -170,7 +275,7 @@ func openOrSync(gitRepo *git.Git, pr *github.PullRequestPayload, gh ghclient.GH)
 		return nil
 	}
 
-	err = gitRepo.EnsureAndFetch(pr.PullRequest.User.Login, pr.PullRequest.Head.Repo.SSHURL)
+	err := gitRepo.EnsureAndFetch(pr.PullRequest.User.Login, pr.PullRequest.Head.Repo.SSHURL)
 	if err != nil {
 		klog.Errorf("git remote setup failed: %s", err)
 		return err

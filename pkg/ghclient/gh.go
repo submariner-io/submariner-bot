@@ -17,8 +17,9 @@ import (
 
 type GH interface {
 	AddLabel(issueOrPRNum int, label string) error
-	ApprovePR(prNum int) error
+	ApprovePR(prNum int, commitID string) error
 	CommentOnPR(prNum int, comment string, args ...interface{})
+	DismissOwnApprovals(prNum int) error
 	EnableAutoMerge(prNum int) error
 	ListFiles(prNum int) ([]*github.CommitFile, error)
 	ListReviews(prNum int) ([]*github.PullRequestReview, error)
@@ -62,12 +63,16 @@ func (gh ghClient) AddLabel(issueOrPRNum int, label string) error {
 	return err
 }
 
-func (gh ghClient) ApprovePR(prNum int) error {
+// ApprovePR submits an APPROVE review for commitID (the SHA whose files were
+// checked). Passing commitID binds the review to that revision so a newer head
+// pushed before CreateReview returns is not implicitly approved.
+func (gh ghClient) ApprovePR(prNum int, commitID string) error {
 	event := "APPROVE"
 	body := "Automatically approved"
 	review := github.PullRequestReviewRequest{
-		Event: &event,
-		Body:  &body,
+		Event:    &event,
+		Body:     &body,
+		CommitID: &commitID,
 	}
 	_, _, err := gh.client.PullRequests.CreateReview(
 		context.Background(),
@@ -76,6 +81,42 @@ func (gh ghClient) ApprovePR(prNum int) error {
 		prNum,
 		&review)
 	return err
+}
+
+// DismissOwnApprovals dismisses APPROVED reviews left by the authenticated user
+// (the bot), e.g. when a PR no longer matches auto-approve rules after a push.
+func (gh ghClient) DismissOwnApprovals(prNum int) error {
+	user, _, err := gh.client.Users.Get(context.Background(), "")
+	if err != nil {
+		return err
+	}
+	botLogin := user.GetLogin()
+
+	reviews, err := gh.ListReviews(prNum)
+	if err != nil {
+		return err
+	}
+
+	message := "Auto-approve withdrawn: PR no longer matches configured only-paths"
+	for _, review := range reviews {
+		if review.GetState() != "APPROVED" {
+			continue
+		}
+		if review.GetUser().GetLogin() != botLogin {
+			continue
+		}
+		_, _, err = gh.client.PullRequests.DismissReview(
+			context.Background(),
+			gh.owner,
+			gh.repo,
+			prNum,
+			review.GetID(),
+			&github.PullRequestReviewDismissalRequest{Message: &message})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (gh ghClient) CommentOnPR(prNum int, comment string, args ...interface{}) {
@@ -169,26 +210,56 @@ func (gh ghClient) EnableAutoMerge(prNum int) error {
 	return nil
 }
 
-func (gh ghClient) ListFiles(prNum int) ([]*github.CommitFile, error) {
-	files, _, err := gh.client.PullRequests.ListFiles(
-		context.Background(),
-		gh.owner,
-		gh.repo,
-		prNum,
-		&github.ListOptions{PerPage: 100})
+// maxPRFiles is GitHub's hard cap for the "List pull request files" API.
+// Results at this size may be truncated, so callers must not treat them as complete.
+const maxPRFiles = 3000
 
-	return files, err
+func (gh ghClient) ListFiles(prNum int) ([]*github.CommitFile, error) {
+	var all []*github.CommitFile
+	opt := &github.ListOptions{PerPage: 100}
+	for {
+		files, resp, err := gh.client.PullRequests.ListFiles(
+			context.Background(),
+			gh.owner,
+			gh.repo,
+			prNum,
+			opt)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, files...)
+		if resp.NextPage == 0 {
+			break
+		}
+		opt.Page = resp.NextPage
+	}
+	if len(all) >= maxPRFiles {
+		return nil, fmt.Errorf("PR #%d lists %d files (GitHub cap); refusing incomplete file list",
+			prNum, len(all))
+	}
+	return all, nil
 }
 
 func (gh ghClient) ListReviews(prNum int) ([]*github.PullRequestReview, error) {
-	reviews, _, err := gh.client.PullRequests.ListReviews(
-		context.Background(),
-		gh.owner,
-		gh.repo,
-		prNum,
-		&github.ListOptions{PerPage: 100})
-
-	return reviews, err
+	var all []*github.PullRequestReview
+	opt := &github.ListOptions{PerPage: 100}
+	for {
+		reviews, resp, err := gh.client.PullRequests.ListReviews(
+			context.Background(),
+			gh.owner,
+			gh.repo,
+			prNum,
+			opt)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, reviews...)
+		if resp.NextPage == 0 {
+			break
+		}
+		opt.Page = resp.NextPage
+	}
+	return all, nil
 }
 
 // fetchPRsWithBase: gets a list of pull requests which have an specific branch as base

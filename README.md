@@ -9,6 +9,25 @@ described in the [GitHub webhook events documentation](https://docs.github.com/e
 We use a [library](https://github.com/go-playground/webhooks/tree/master/github) that provides a good interface to handle those events
 which are handled in the [handler.go file](https://github.com/submariner-io/submariner-bot/blob/devel/pkg/handler/handler.go):
 
+## Per-repository config
+
+Each repository can ship a `.submarinerbot.yaml` on the PR base branch. Example used by
+[submariner-io/releases](https://github.com/submariner-io/releases):
+
+```yaml
+auto-approve:
+  only-paths:
+    - releases/v*.yaml
+```
+
+When a PR is opened or updated and **every** changed file matches `only-paths`, the bot
+approves the PR (any base branch). Renames must match on both the new and previous
+paths. It does not enable auto-merge. Those PRs are expected to need only the bot's
+approval (plus required checks) to merge.
+
+`only-paths` patterns ending in `/*` or `/` match that directory prefix; other patterns
+use Go `path.Match` (e.g. `releases/v*.yaml`).
+
 ## Developing and testing locally
 
 You need Go to run and test submariner-bot locally:
