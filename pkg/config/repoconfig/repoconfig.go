@@ -19,6 +19,11 @@ type BotConfig struct {
 		Approvals *int
 		Label     *string
 	} `yaml:"label-approved"`
+	// AutoApprove approves a PR when every changed file matches one of OnlyPaths.
+	// Patterns ending in "/*" or "/" match that directory prefix; otherwise exact or path.Match.
+	AutoApprove *struct {
+		OnlyPaths []string `yaml:"only-paths"`
+	} `yaml:"auto-approve"`
 }
 
 func Read(gitRepo *git.Git, sha string) (*BotConfig, error) {
