@@ -119,10 +119,28 @@ func isGitHubActionsUpdatePR(pr *github.PullRequestPayload, gh ghclient.GH) bool
 }
 
 // evaluateAutoApprove reports whether the PR matches auto-approve rules.
-// A non-nil error means the check could not be completed (e.g. ListFiles failed);
-// callers must not treat that as a confirmed mismatch (do not dismiss approvals).
+// A non-nil error means the check could not be completed (the permission lookup or ListFiles failed);
+// nothing is approved then, and an earlier approval is withdrawn on synchronize.
 func evaluateAutoApprove(config *repoconfig.BotConfig, pr *github.PullRequestPayload, gh ghclient.GH) (bool, error) {
 	if config == nil || config.AutoApprove == nil || len(config.AutoApprove.OnlyPaths) == 0 {
+		return false, nil
+	}
+
+	// Only PRs from a branch in this repository by an author with write access are eligible.
+	if pr.PullRequest.Head.Repo.FullName != pr.PullRequest.Base.Repo.FullName {
+		klog.Infof("PR #%d is from fork %q, not eligible for auto-approve", pr.Number, pr.PullRequest.Head.Repo.FullName)
+		return false, nil
+	}
+
+	login := pr.PullRequest.User.Login
+
+	permission, err := gh.GetPermission(login)
+	if err != nil {
+		return false, err
+	}
+
+	if permission != "admin" && permission != "write" {
+		klog.Infof("PR #%d author %q has %q permission, not eligible for auto-approve", pr.Number, login, permission)
 		return false, nil
 	}
 
@@ -199,10 +217,13 @@ func reconcilePathAutoApprove(pr *github.PullRequestPayload, gh ghclient.GH, con
 
 	match, evalErr := evaluateAutoApprove(config, pr, gh)
 	if evalErr != nil {
+		// Stale reviews are not dismissed automatically on the protected branches, so an earlier approval
+		// would stay valid for content that could not be checked. Withdraw it; the next push approves
+		// again if the PR matches.
 		klog.Errorf("Auto-approve evaluation failed for PR #%d: %s", prNum, evalErr)
-		return
 	}
-	if match {
+
+	if match && evalErr == nil {
 		if pr.Action == "opened" || pr.Action == "synchronize" {
 			klog.Infof("Auto-approving PR #%d at %s: all changed files match only-paths",
 				prNum, pr.PullRequest.Head.Sha)
