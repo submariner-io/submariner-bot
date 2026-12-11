@@ -22,8 +22,11 @@ auto-approve:
 
 When a PR is opened or updated and **every** changed file matches `only-paths`, the bot
 approves the PR (any base branch). Renames must match on both the new and previous
-paths. It does not enable auto-merge. Those PRs are expected to need only the bot's
-approval (plus required checks) to merge.
+paths. The PR must come from a branch in the same repository, and its author must have
+write access to it. The configuration is read from the base branch. The bot does not
+enable auto-merge, and its approval counts as one approval: the branch protection rules
+still decide what else is needed to merge. When a push leaves the PR no longer matching,
+or its author or files cannot be checked, the bot withdraws its earlier approval.
 
 `only-paths` patterns ending in `/*` or `/` match that directory prefix; other patterns
 use Go `path.Match` (e.g. `releases/v*.yaml`).

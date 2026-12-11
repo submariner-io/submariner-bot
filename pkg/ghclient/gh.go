@@ -21,6 +21,7 @@ type GH interface {
 	CommentOnPR(prNum int, comment string, args ...interface{})
 	DismissOwnApprovals(prNum int) error
 	EnableAutoMerge(prNum int) error
+	GetPermission(login string) (string, error)
 	ListFiles(prNum int) ([]*github.CommitFile, error)
 	ListReviews(prNum int) ([]*github.PullRequestReview, error)
 	UpdateDependingPRs(prNum int, baseRef string, branchesToDelete []string) error
@@ -83,6 +84,17 @@ func (gh ghClient) ApprovePR(prNum int, commitID string) error {
 	return err
 }
 
+// GetPermission returns the author's permission on the repository: admin, write, read or none.
+// GitHub reports the maintain role as write and the triage role as read.
+func (gh ghClient) GetPermission(login string) (string, error) {
+	level, _, err := gh.client.Repositories.GetPermissionLevel(context.Background(), gh.owner, gh.repo, login)
+	if err != nil {
+		return "", err
+	}
+
+	return level.GetPermission(), nil
+}
+
 // DismissOwnApprovals dismisses APPROVED reviews left by the authenticated user
 // (the bot), e.g. when a PR no longer matches auto-approve rules after a push.
 func (gh ghClient) DismissOwnApprovals(prNum int) error {
@@ -97,7 +109,7 @@ func (gh ghClient) DismissOwnApprovals(prNum int) error {
 		return err
 	}
 
-	message := "Auto-approve withdrawn: PR no longer matches configured only-paths"
+	message := "Auto-approve withdrawn: PR no longer qualifies for path-based auto-approve"
 	for _, review := range reviews {
 		if review.GetState() != "APPROVED" {
 			continue
